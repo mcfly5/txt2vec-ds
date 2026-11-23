@@ -18,6 +18,8 @@ class Configuration(DigitalConfig):
     use_reranker: bool = True
     k_documents: int = 100  # candidates after hybrid search (reranker input)
     g_documents: int = 10  # documents passed to the generator
+    groupby: bool = False  # group the generator documents by source, in file order
+    max_chunks_from_source: int = 0  # max documents per source passed to the generator; 0: no limit
     qdrant_url: str = 'https://qdrant.k8s-test'
     qdrant_collection: str = 'documents'
     max_tasks: int = 10

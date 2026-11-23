@@ -25,6 +25,10 @@ class RequestOptions(BaseModel):
     """Per-request overrides of the service settings."""
     use_generation: bool = True  # False: skip the LLM, return the documents only
     use_reranker: bool | None = None  # None: use the use_reranker setting
+    # Chunks of one source next to each other, in file order; None: use the groupby setting
+    groupby: bool | None = None
+    # At most this many chunks per source; None: use the max_chunks_from_source setting
+    max_chunks_from_source: int | None = Field(default=None, ge=1)
 
 
 class MessageEvent(BaseModel):

@@ -8,7 +8,12 @@ from qdrant_client import models
 
 from src.events import MessageEvent, ResponseErrorCode, ResponseStatus
 from src.processors import data_getter
-from src.processors.data_getter import DataGetter, RetrievalError
+from src.processors.data_getter import (
+    DataGetter,
+    RetrievalError,
+    group_by_source,
+    limit_per_source,
+)
 from src.processors.vector_store import DENSE_VECTOR, SPARSE_VECTOR
 
 
@@ -246,6 +251,8 @@ def test_call_records_options_in_trace(make_getter):
     assert span.update_trace.call_args.kwargs["metadata"] == {
         "use_generation": False,
         "use_reranker": False,
+        "groupby": False,
+        "max_chunks_from_source": None,
     }
 
 
@@ -331,3 +338,144 @@ def test_init_reports_embedding_model_load_error(monkeypatch, make_conf, sent_er
     with pytest.raises(RuntimeError):
         DataGetter(make_conf())
     assert sent_errors() == ["EMBEDDINGS_ERROR"]
+
+
+# --- limit_per_source / group_by_source -----------------------------------------
+
+
+def doc(name: str, source: str | None, **metadata) -> Document:
+    meta = {"source": source, **metadata} if source is not None else metadata
+    return Document(page_content=name, metadata=meta)
+
+
+def names(docs: list[Document]) -> list[str]:
+    return [d.page_content for d in docs]
+
+
+def test_limit_per_source_keeps_rank_order():
+    docs = [doc("a1", "a"), doc("b1", "b"), doc("a2", "a"), doc("a3", "a"), doc("b2", "b")]
+    assert names(limit_per_source(docs, 2)) == ["a1", "b1", "a2", "b2"]
+    assert names(limit_per_source(docs, 1)) == ["a1", "b1"]
+
+
+def test_limit_per_source_ignores_documents_without_source():
+    docs = [doc("x", None), doc("y", None), doc("a1", "a"), doc("a2", "a")]
+    assert names(limit_per_source(docs, 1)) == ["x", "y", "a1"]
+
+
+def test_group_by_source_orders_groups_by_best_rank_and_chunks_by_file_order():
+    docs = [
+        doc("a-p3", "a", **{"part#": 3}),
+        doc("b-p0", "b", **{"part#": 0}),
+        doc("a-p1c1", "a", **{"part#": 1, "child#": 1}),
+        doc("c-p5", "c", **{"part#": 5}),
+        doc("a-p1c0", "a", **{"part#": 1, "child#": 0}),
+        doc("b-p0c2", "b", **{"part#": 0, "child#": 2}),
+    ]
+    assert names(group_by_source(docs)) == [
+        "a-p1c0", "a-p1c1", "a-p3", "b-p0", "b-p0c2", "c-p5",
+    ]
+
+
+def test_group_by_source_without_part_keeps_rank_order():
+    docs = [
+        doc("a-r0", "a"),
+        doc("a-p2", "a", **{"part#": 2}),
+        doc("x", None),
+        doc("a-r3", "a"),
+        doc("y", None),
+    ]
+    # positioned chunks first, then the others in rank; no-source docs stay single
+    assert names(group_by_source(docs)) == ["a-p2", "a-r0", "a-r3", "x", "y"]
+
+
+def multi_source_points() -> list[SimpleNamespace]:
+    # rank order: a0 a1 a2 b0 a3 c0; chunk i of a source has part# from `parts`
+    spec = [("a", 2), ("a", 0), ("a", 1), ("b", 0), ("a", 3), ("c", 0)]
+    result = []
+    for i, (source, part) in enumerate(spec):
+        p = point(i, **{"part#": part})
+        p.payload["metadata"]["source"] = source
+        p.payload["document"] = f"{source}-p{part}"
+        result.append(p)
+    return result
+
+
+def test_call_limit_per_source_refills_from_other_sources(make_getter, qdrant):
+    qdrant.query_points.return_value = SimpleNamespace(points=multi_source_points())
+    event = make_event()
+    event.options.max_chunks_from_source = 2
+
+    result = make_getter(g_documents=3)(event)
+
+    assert names(result.documents) == ["a-p2", "a-p0", "b-p0"]
+
+
+def test_call_limit_per_source_from_config(make_getter, qdrant):
+    qdrant.query_points.return_value = SimpleNamespace(points=multi_source_points())
+
+    result = make_getter(g_documents=3, max_chunks_from_source=1)(make_event())
+
+    assert names(result.documents) == ["a-p2", "b-p0", "c-p0"]
+
+
+def test_call_request_limit_overrides_config(make_getter, qdrant):
+    qdrant.query_points.return_value = SimpleNamespace(points=multi_source_points())
+    event = make_event()
+    event.options.max_chunks_from_source = 2
+
+    result = make_getter(g_documents=3, max_chunks_from_source=1)(event)
+
+    assert names(result.documents) == ["a-p2", "a-p0", "b-p0"]
+
+
+def test_call_limit_reranks_all_candidates(make_getter, qdrant, reranker_cls):
+    qdrant.query_points.return_value = SimpleNamespace(points=multi_source_points())
+    event = make_event()
+    event.options.max_chunks_from_source = 1
+
+    result = make_getter(use_reranker=True, g_documents=2)(event)
+
+    reranker = reranker_cls.return_value
+    assert reranker.call_args.kwargs == {"top_n": None}
+    # reranked (reversed): c0 a3 b0 a2 a1 a0 -> one per source -> top 2
+    assert names(result.documents) == ["c-p0", "a-p3"]
+
+
+def test_call_groupby_sorts_by_file_order(make_getter, qdrant):
+    qdrant.query_points.return_value = SimpleNamespace(points=multi_source_points())
+    event = make_event()
+    event.options.groupby = True
+
+    result = make_getter(g_documents=5)(event)
+
+    # top 5: a-p2 a-p0 a-p1 b-p0 a-p3 -> grouped
+    assert names(result.documents) == ["a-p0", "a-p1", "a-p2", "a-p3", "b-p0"]
+
+
+@pytest.mark.parametrize(("conf_value", "override", "grouped"), [
+    (True, None, True),
+    (True, False, False),
+    (False, None, False),
+])
+def test_call_groupby_override(make_getter, qdrant, conf_value, override, grouped):
+    qdrant.query_points.return_value = SimpleNamespace(points=multi_source_points())
+    event = make_event()
+    event.options.groupby = override
+
+    result = make_getter(g_documents=3, groupby=conf_value)(event)
+
+    expected = ["a-p0", "a-p1", "a-p2"] if grouped else ["a-p2", "a-p0", "a-p1"]
+    assert names(result.documents) == expected
+
+
+def test_call_limit_and_groupby(make_getter, qdrant):
+    qdrant.query_points.return_value = SimpleNamespace(points=multi_source_points())
+    event = make_event()
+    event.options.max_chunks_from_source = 2
+    event.options.groupby = True
+
+    result = make_getter(g_documents=4)(event)
+
+    # limited: a-p2 a-p0 b-p0 c-p0 -> grouped
+    assert names(result.documents) == ["a-p0", "a-p2", "b-p0", "c-p0"]

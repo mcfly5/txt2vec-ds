@@ -43,6 +43,8 @@ The collection and payload indexes are created by `Txt2Vec` on startup if they d
 2. One `query_points` request runs two prefetches, `emb` and `bm25`, each returning `prefetch_k` candidates. They're merged with Reciprocal Rank Fusion (RRF) into the top `k_documents` candidates (100 by default).
 3. If `tags` is non-empty, both prefetches are filtered with `tags` matching any of them. Empty tags or `None` means no filter.
 4. If the reranker is on for the request (see [Request options](#request-options)), all `k_documents` candidates are reranked by Infinity (`reranker_base_url`, model `reranker_name`), and only the top `g_documents` (10 by default) are passed to the generator. Without the reranker, the top `g_documents` by RRF are passed. The reranker score is stored in `metadata["rerank_score"]`. If the reranker request fails, the error is logged and reported (`RERANKER_ERROR`), and the top `g_documents` by RRF are passed instead.
+5. If `max_chunks_from_source` is on for the request, at most that many chunks per `source` are kept before taking the top `g_documents`, so the freed slots go to the next chunks of other sources. In this case the reranker returns all `k_documents` candidates, not only the top `g_documents`.
+6. If `groupby` is on, the `g_documents` chunks are reordered: chunks of one source are put next to each other, and the groups are ordered by the rank of their best chunk. Inside a group chunks follow the file order (`metadata["part#"]`, then `metadata["child#"]`, set at indexing). The generator prompt, `doc_array` and `documents` use this order.
 
 If embedding or the Qdrant query fails, `DataGetter` doesn't raise. It marks the event as failed (see [Response status](#response-status-backend-callback)) and passes an empty document list on, so the backend is still notified.
 
@@ -57,7 +59,12 @@ Results are `langchain_core.documents.Document` objects. `metadata` contains the
   "message": "what is x?",
   "conversation_id": 1,
   "tags": [],
-  "options": {"use_generation": false, "use_reranker": true}
+  "options": {
+    "use_generation": false,
+    "use_reranker": true,
+    "groupby": true,
+    "max_chunks_from_source": 3
+  }
 }
 ```
 
@@ -65,8 +72,10 @@ Results are `langchain_core.documents.Document` objects. `metadata` contains the
 |---|---|---|
 | `use_generation` | `true` | `false` skips the LLM. The callback is `completed` with `response: ""`, and `doc_array` and `documents` hold the retrieved documents. |
 | `use_reranker` | `null` | `true` / `false` turns the reranker on or off for this request; `null` uses the `use_reranker` setting |
+| `groupby` | `null` | `true` puts chunks of one source next to each other, in file order (see [Retrieval](#retrieval-datagetter)); `null` uses the `groupby` setting |
+| `max_chunks_from_source` | `null` | at most this many chunks per source are passed to the generator (≥ 1); `null` uses the `max_chunks_from_source` setting |
 
-Both are recorded in the trace metadata (see [Observability](#observability-langfuse)).
+All of them are recorded in the trace metadata (see [Observability](#observability-langfuse)).
 
 ## Response status (backend callback)
 
@@ -123,6 +132,8 @@ Used from `Configuration`:
 | `k_documents` | retrieval | candidates after fusion, input to the reranker (default `100`) |
 | `g_documents` | retrieval | documents passed to the generator (default `10`), should be ≤ `k_documents` |
 | `use_reranker` | retrieval | enable the reranker |
+| `groupby` | retrieval | group the generator documents by source, in file order (default `false`) |
+| `max_chunks_from_source` | retrieval | max chunks per source passed to the generator; `0` means no limit (default `0`) |
 | `backend_callback_url` | callback | backend endpoint for the `ResponseEvent` |
 | `backend_callback_timeout` | callback | callback request timeout, seconds (default `10`) |
 
@@ -153,8 +164,10 @@ Each user message becomes one Langfuse trace (SDK v3, needs Langfuse server v3+)
 ```
 trace "rag-query"   session = conversation_id, tags = query tags, input = message,
                     output = response (doc_array if options.use_generation is false),
-                    metadata = use_generation, use_reranker (effective value)
-├─ retrieval          DataGetter: the documents passed to the generator (source, headers, scores, text)
+                    metadata = use_generation, use_reranker, groupby,
+                               max_chunks_from_source (effective values)
+├─ retrieval          DataGetter: the documents passed to the generator
+│                     (source, headers, part#/child#, scores, text)
 │  ├─ hybrid-search   query, tags, limits; candidates with RRF scores
 │  └─ rerank          index -> relevance_score; level ERROR if the reranker failed; absent if off
 └─ generation         Generation: response, doc_array, status, error_code, error_message

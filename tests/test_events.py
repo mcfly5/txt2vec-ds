@@ -59,6 +59,27 @@ def test_message_event_options_default(kwargs):
     assert options == RequestOptions()
     assert options.use_generation is True
     assert options.use_reranker is None
+    assert options.groupby is None
+    assert options.max_chunks_from_source is None
+
+
+def test_message_event_parses_grouping_options():
+    event = MessageEvent.model_validate(
+        {
+            "message": "q",
+            "conversation_id": 1,
+            "tags": [],
+            "options": {"groupby": True, "max_chunks_from_source": 3},
+        }
+    )
+    assert event.options.groupby is True
+    assert event.options.max_chunks_from_source == 3
+
+
+@pytest.mark.parametrize("value", [0, -1])
+def test_max_chunks_from_source_must_be_positive(value):
+    with pytest.raises(ValueError):
+        RequestOptions(max_chunks_from_source=value)
 
 
 def test_message_event_parses_nested_options():

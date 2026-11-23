@@ -33,6 +33,47 @@ class RetrievalError(Exception):
         self.code = code
 
 
+def limit_per_source(docs: list[Document], max_n: int) -> list[Document]:
+    """Keep at most max_n documents per source, in the given (rank) order.
+
+    Documents without a source are not limited.
+    """
+    counts: dict[str, int] = {}
+    kept = []
+    for doc in docs:
+        source = doc.metadata.get("source")
+        if source is not None:
+            if counts.get(source, 0) >= max_n:
+                continue
+            counts[source] = counts.get(source, 0) + 1
+        kept.append(doc)
+    return kept
+
+
+def group_by_source(docs: list[Document]) -> list[Document]:
+    """Put documents of one source next to each other, in their order in the file.
+
+    Groups are ordered by the rank of their best document (first appearance).
+    Inside a group the order is by part# (header section) and child# (split of a
+    long section), as set at indexing; documents without part# keep the rank order.
+    Documents without a source stay single.
+    """
+    groups: dict[object, list[tuple[int, Document]]] = {}
+    for rank, doc in enumerate(docs):
+        source = doc.metadata.get("source")
+        key = ("source", source) if source is not None else ("rank", rank)
+        groups.setdefault(key, []).append((rank, doc))
+
+    def file_order(item: tuple[int, Document]) -> tuple:
+        rank, doc = item
+        part = doc.metadata.get("part#")
+        if part is None:
+            return (1, 0, 0, rank)  # after the positioned ones, in rank order
+        return (0, part, doc.metadata.get("child#", 0), rank)
+
+    return [doc for group in groups.values() for _, doc in sorted(group, key=file_order)]
+
+
 class DataGetter(Processor):
     def __init__(self, conf: Configuration) -> None:
         self.conf = conf
@@ -59,6 +100,17 @@ class DataGetter(Processor):
             if query.options.use_reranker is not None
             else self.conf.use_reranker
         )
+        groupby = (
+            query.options.groupby
+            if query.options.groupby is not None
+            else self.conf.groupby
+        )
+        # 0 (or unset) in the config means no limit.
+        max_per_source = (
+            query.options.max_chunks_from_source
+            or self.conf.max_chunks_from_source
+            or None
+        )
         with self.langfuse.start_as_current_span(
             name="retrieval", trace_context={"trace_id": trace_id}
         ) as span:
@@ -72,6 +124,8 @@ class DataGetter(Processor):
                 metadata={
                     "use_generation": query.options.use_generation,
                     "use_reranker": use_reranker,
+                    "groupby": groupby,
+                    "max_chunks_from_source": max_per_source,
                 },
             )
             # Errors are not raised further: Generation turns the failed event into a
@@ -80,7 +134,10 @@ class DataGetter(Processor):
                 docs = self.retrieve(query.message, query.tags, self.conf.k_documents)
                 if use_reranker and docs:
                     logger.info("Using reranker")
-                    docs = self.reranker(query.message, docs, top_n=self.conf.g_documents)
+                    # With a per-source limit keep the whole reranked list, so the
+                    # dropped documents are replaced by the next ones.
+                    top_n = None if max_per_source else self.conf.g_documents
+                    docs = self.reranker(query.message, docs, top_n=top_n)
             except RetrievalError as err:
                 query.fail(err.code, err)
                 docs = []
@@ -90,8 +147,12 @@ class DataGetter(Processor):
                 docs = []
             if query.error_code:
                 span.update(level="ERROR", status_message=query.error_message)
+            if max_per_source:
+                docs = limit_per_source(docs, max_per_source)
             # Also covers the reranker being off: the generator gets the top RRF results.
             docs = docs[: self.conf.g_documents]
+            if groupby:
+                docs = group_by_source(docs)
             logger.info(f"{len(docs)} docs passed to generator")
             span.update(output=[doc_summary(doc, with_text=True) for doc in docs])
         return Documents(query=query.message, documents=docs, event=query)

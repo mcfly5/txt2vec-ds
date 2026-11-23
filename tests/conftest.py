@@ -57,6 +57,8 @@ class Configuration:
         self.use_reranker = False
         self.k_documents = 100
         self.g_documents = 10
+        self.groupby = False
+        self.max_chunks_from_source = 0
         self.qdrant_url = "https://qdrant.test"
         self.qdrant_collection = "documents"
         self.backend_callback_url = "http://backend.test/api/v1/model_result"

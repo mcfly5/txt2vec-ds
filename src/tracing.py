@@ -64,7 +64,10 @@ def observe_span(name: str) -> Callable[[F], F]:
 
 def doc_summary(doc: Document, with_text: bool = False) -> dict:
     """Compact view of a retrieved document for span payloads."""
-    keys = ("id", "source", "Header 1", "Header 2", "Header 3", "score", "rerank_score")
+    keys = (
+        "id", "source", "Header 1", "Header 2", "Header 3",
+        "part#", "child#", "score", "rerank_score",
+    )
     summary = {k: doc.metadata[k] for k in keys if k in doc.metadata}
     if with_text:
         summary["text"] = doc.page_content
