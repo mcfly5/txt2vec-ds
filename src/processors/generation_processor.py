@@ -3,7 +3,13 @@ from langfuse.types import TraceContext
 from loguru import logger
 
 from config import Configuration
-from src.events import Documents, ResponseErrorCode, ResponseEvent, ResponseStatus
+from src.events import (
+    Documents,
+    ResponseErrorCode,
+    ResponseEvent,
+    ResponseStatus,
+    RetrievedDocument,
+)
 from src.prompts import prompt_gen
 from src.llm_agent import LLMAgent
 from src.tracing import init_langfuse
@@ -28,10 +34,18 @@ class Generation(Processor):
                 logger.exception(f'Generation failed: {err}')
                 documents.event.fail(ResponseErrorCode.INTERNAL_ERROR, err)
                 response = self.build_response(documents)
-            span.update(output=response.model_dump(exclude={'conversation_id', 'trace_id'}))
+            # documents are already in the retrieval span, with their text.
+            span.update(output=response.model_dump(
+                exclude={'conversation_id', 'trace_id', 'documents'}
+            ))
             if response.status == ResponseStatus.FAILED:
                 span.update(level='ERROR', status_message=response.error_message)
-            span.update_trace(output=response.response)
+            # Without generation the documents are the result, so show their sources.
+            span.update_trace(
+                output=response.response
+                if documents.event.options.use_generation
+                else response.doc_array
+            )
         return response
 
     def generate(self, documents: Documents) -> ResponseEvent:
@@ -44,6 +58,10 @@ class Generation(Processor):
         if not self.documents:
             logger.info('No documents retrieved, skip generation')
             event.status = ResponseStatus.NO_DOCUMENTS
+            return self.build_response(documents)
+        if not event.options.use_generation:
+            logger.info('Generation disabled for this request, returning documents')
+            event.doc_array = [doc.metadata['source'] for doc in self.documents]
             return self.build_response(documents)
         logger.info('Started generation')
 
@@ -74,6 +92,9 @@ class Generation(Processor):
             conversation_id=event.conversation_id,
             response=event.response if completed else '',
             doc_array=event.doc_array if completed else [],
+            documents=[
+                RetrievedDocument.from_document(doc) for doc in documents.documents or []
+            ] if completed else [],
             status=event.status,
             error_code=event.error_code,
             error_message=event.error_message,

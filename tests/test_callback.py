@@ -4,7 +4,7 @@ import pytest
 import requests
 from requests.adapters import BaseAdapter
 
-from src.events import ResponseErrorCode, ResponseEvent, ResponseStatus
+from src.events import ResponseErrorCode, ResponseEvent, ResponseStatus, RetrievedDocument
 from src.processors.callback import Callback
 
 
@@ -52,7 +52,8 @@ def response_event(**kwargs) -> ResponseEvent:
 def test_posts_response_event_as_json(make_callback, conf, sent_errors):
     callback, adapter = make_callback()
 
-    callback(response_event(response="answer", doc_array=["a.md"]))
+    doc = RetrievedDocument(id="p1", text="chunk", source="a.md", headers=["Title"], score=0.5)
+    callback(response_event(response="answer", doc_array=["a.md"], documents=[doc]))
 
     (request,) = adapter.requests
     assert request.method == "POST"
@@ -62,6 +63,16 @@ def test_posts_response_event_as_json(make_callback, conf, sent_errors):
         "conversation_id": 7,
         "response": "answer",
         "doc_array": ["a.md"],
+        "documents": [
+            {
+                "id": "p1",
+                "text": "chunk",
+                "source": "a.md",
+                "headers": ["Title"],
+                "score": 0.5,
+                "rerank_score": None,
+            }
+        ],
         "status": "completed",
         "error_code": None,
         "error_message": None,

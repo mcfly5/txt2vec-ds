@@ -42,11 +42,31 @@ The collection and payload indexes are created by `Txt2Vec` on startup if they d
 1. The query is embedded with the same dense model as at indexing time, and with BM25 `query_embed()`.
 2. One `query_points` request runs two prefetches, `emb` and `bm25`, each returning `prefetch_k` candidates. They're merged with Reciprocal Rank Fusion (RRF) into the top `k_documents` candidates (100 by default).
 3. If `tags` is non-empty, both prefetches are filtered with `tags` matching any of them. Empty tags or `None` means no filter.
-4. If `use_reranker` is set, all `k_documents` candidates are reranked by Infinity (`reranker_base_url`, model `reranker_name`), and only the top `g_documents` (10 by default) are passed to the generator. Without the reranker, the top `g_documents` by RRF are passed. The reranker score is stored in `metadata["rerank_score"]`. If the reranker request fails, the error is logged and reported (`RERANKER_ERROR`), and the top `g_documents` by RRF are passed instead.
+4. If the reranker is on for the request (see [Request options](#request-options)), all `k_documents` candidates are reranked by Infinity (`reranker_base_url`, model `reranker_name`), and only the top `g_documents` (10 by default) are passed to the generator. Without the reranker, the top `g_documents` by RRF are passed. The reranker score is stored in `metadata["rerank_score"]`. If the reranker request fails, the error is logged and reported (`RERANKER_ERROR`), and the top `g_documents` by RRF are passed instead.
 
 If embedding or the Qdrant query fails, `DataGetter` doesn't raise. It marks the event as failed (see [Response status](#response-status-backend-callback)) and passes an empty document list on, so the backend is still notified.
 
 Results are `langchain_core.documents.Document` objects. `metadata` contains the payload metadata plus `tags`, `id` and `score`. The score is the RRF score, which is rank-based and not comparable to cosine similarity, so don't threshold it.
+
+## Request options
+
+`MessageEvent.options` (`RequestOptions`) overrides the service settings for one request. It's optional: a missing or `null` `options` means the defaults.
+
+```json
+{
+  "message": "what is x?",
+  "conversation_id": 1,
+  "tags": [],
+  "options": {"use_generation": false, "use_reranker": true}
+}
+```
+
+| `options` field | Default | Meaning |
+|---|---|---|
+| `use_generation` | `true` | `false` skips the LLM. The callback is `completed` with `response: ""`, and `doc_array` and `documents` hold the retrieved documents. |
+| `use_reranker` | `null` | `true` / `false` turns the reranker on or off for this request; `null` uses the `use_reranker` setting |
+
+Both are recorded in the trace metadata (see [Observability](#observability-langfuse)).
 
 ## Response status (backend callback)
 
@@ -57,6 +77,7 @@ Every query ends with exactly one `POST` of `ResponseEvent` to `backend_callback
 | `conversation_id` | from the incoming `MessageEvent` |
 | `response` | answer text; `""` unless `status` is `completed` |
 | `doc_array` | `metadata.source` of the documents passed to the LLM; `[]` unless `completed` |
+| `documents` | the same documents with their text (see below); `[]` unless `completed` |
 | `status` | `completed`, `no_documents` or `failed` |
 | `error_code` | `null` unless `failed` |
 | `error_message` | exception text, at most 500 characters; for logs, not for users |
@@ -64,7 +85,7 @@ Every query ends with exactly one `POST` of `ResponseEvent` to `backend_callback
 
 | `status` | When | `error_code` |
 |---|---|---|
-| `completed` | the LLM answered using the retrieved documents | `null` |
+| `completed` | the LLM answered using the retrieved documents, or documents were found and `options.use_generation` is `false` | `null` |
 | `no_documents` | retrieval found nothing (e.g. no document matches the tags); the LLM isn't called | `null` |
 | `failed` | embedding the query failed | `EMBEDDINGS_ERROR` |
 | | the Qdrant query failed | `QDRANT_ERROR` |
@@ -72,6 +93,17 @@ Every query ends with exactly one `POST` of `ResponseEvent` to `backend_callback
 | | any other error in retrieval or generation | `INTERNAL_ERROR` |
 
 A reranker failure doesn't change the status: the RRF order is used and the query is `completed`.
+
+Each item of `documents` (`RetrievedDocument`), in the order they were passed to the generator:
+
+| Field | Meaning |
+|---|---|
+| `id` | Qdrant point id |
+| `text` | chunk text, without the header path |
+| `source` | `metadata.source` |
+| `headers` | `Header 1..3` of the chunk that are present, outermost first |
+| `score` | RRF score (rank-based, don't threshold it) |
+| `rerank_score` | reranker relevance score; `null` if the reranker didn't run or failed |
 
 The status travels on `MessageEvent` (`status`, `error_code`, `error_message`, set with `MessageEvent.fail()`), and `Generation` copies it into `ResponseEvent`. The values are defined in `src/events.py` (`ResponseStatus`, `ResponseErrorCode`). The backend is owned by another team, so agree any change to these fields or values with them first.
 
@@ -119,12 +151,15 @@ The embedder and the reranker can run on one Infinity server (point both URLs at
 Each user message becomes one Langfuse trace (SDK v3, needs Langfuse server v3+):
 
 ```
-trace "rag-query"   session = conversation_id, tags = query tags, input = message, output = response
+trace "rag-query"   session = conversation_id, tags = query tags, input = message,
+                    output = response (doc_array if options.use_generation is false),
+                    metadata = use_generation, use_reranker (effective value)
 ├─ retrieval          DataGetter: the documents passed to the generator (source, headers, scores, text)
 │  ├─ hybrid-search   query, tags, limits; candidates with RRF scores
-│  └─ rerank          index -> relevance_score; level ERROR if the reranker failed
+│  └─ rerank          index -> relevance_score; level ERROR if the reranker failed; absent if off
 └─ generation         Generation: response, doc_array, status, error_code, error_message
-   └─ llm             the LLM call (langfuse.openai): messages, model, token usage, latency
+   └─ llm             the LLM call (langfuse.openai): messages, model, token usage, latency;
+                      absent if options.use_generation is false
 ```
 
 `retrieval` and `generation` get level ERROR when the query failed, with `error_message` as the status message.

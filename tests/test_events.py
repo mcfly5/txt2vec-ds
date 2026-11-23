@@ -1,9 +1,14 @@
+import pytest
+from langchain_core.documents import Document
+
 from src.events import (
     ERROR_MESSAGE_LIMIT,
     MessageEvent,
     ResponseErrorCode,
     ResponseEvent,
+    RequestOptions,
     ResponseStatus,
+    RetrievedDocument,
 )
 
 
@@ -45,3 +50,52 @@ def test_response_event_serializes_enum_values():
     assert data["error_code"] == "EMBEDDINGS_ERROR"
     assert data["response"] == ""
     assert data["doc_array"] == []
+    assert data["documents"] == []
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"options": None}])
+def test_message_event_options_default(kwargs):
+    options = make_event(**kwargs).options
+    assert options == RequestOptions()
+    assert options.use_generation is True
+    assert options.use_reranker is None
+
+
+def test_message_event_parses_nested_options():
+    event = MessageEvent.model_validate(
+        {"message": "q", "conversation_id": 1, "tags": [], "options": {"use_generation": False}}
+    )
+    assert event.options.use_generation is False
+    assert event.options.use_reranker is None
+
+
+def test_retrieved_document_from_document():
+    doc = Document(
+        page_content="chunk",
+        metadata={
+            "source": "a.md",
+            "Header 1": "Title",
+            "Header 2": "Section",
+            "id": 42,
+            "score": 0.5,
+            "rerank_score": 0.9,
+            "tokens": 10,
+        },
+    )
+    assert RetrievedDocument.from_document(doc).model_dump() == {
+        "id": "42",
+        "text": "chunk",
+        "source": "a.md",
+        "headers": ["Title", "Section"],
+        "score": 0.5,
+        "rerank_score": 0.9,
+    }
+
+
+def test_retrieved_document_missing_metadata():
+    retrieved = RetrievedDocument.from_document(Document(page_content="chunk", metadata={}))
+    assert retrieved.id is None
+    assert retrieved.source is None
+    assert retrieved.headers == []
+    assert retrieved.score is None
+    assert retrieved.rerank_score is None

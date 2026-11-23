@@ -47,12 +47,18 @@ class DataGetter(Processor):
             )
             raise err
         self.client = get_qdrant_client(conf)
-        self.reranker = Reranker(conf) if conf.use_reranker else None
+        # Always built: a request can turn the reranker on even if use_reranker is off.
+        self.reranker = Reranker(conf)
 
     def __call__(self, query: MessageEvent) -> Documents:
         logger.info(f"calling DataGetter with tags: {query.tags}")
         trace_id = new_trace_id()
         set_trace_id(query, trace_id)
+        use_reranker = (
+            query.options.use_reranker
+            if query.options.use_reranker is not None
+            else self.conf.use_reranker
+        )
         with self.langfuse.start_as_current_span(
             name="retrieval", trace_context={"trace_id": trace_id}
         ) as span:
@@ -63,12 +69,16 @@ class DataGetter(Processor):
                 ),
                 tags=query.tags or [],
                 input=query.message,
+                metadata={
+                    "use_generation": query.options.use_generation,
+                    "use_reranker": use_reranker,
+                },
             )
             # Errors are not raised further: Generation turns the failed event into a
             # failed ResponseEvent, so the backend is still notified.
             try:
                 docs = self.retrieve(query.message, query.tags, self.conf.k_documents)
-                if self.reranker and docs:
+                if use_reranker and docs:
                     logger.info("Using reranker")
                     docs = self.reranker(query.message, docs, top_n=self.conf.g_documents)
             except RetrievalError as err:
@@ -80,7 +90,7 @@ class DataGetter(Processor):
                 docs = []
             if query.error_code:
                 span.update(level="ERROR", status_message=query.error_message)
-            # Also covers use_reranker=False: the generator gets the top RRF results.
+            # Also covers the reranker being off: the generator gets the top RRF results.
             docs = docs[: self.conf.g_documents]
             logger.info(f"{len(docs)} docs passed to generator")
             span.update(output=[doc_summary(doc, with_text=True) for doc in docs])

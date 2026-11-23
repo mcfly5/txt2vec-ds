@@ -35,10 +35,53 @@ def test_completed(generation):
     assert response.status == ResponseStatus.COMPLETED
     assert response.response == "the answer"
     assert response.doc_array == ["a.md", "b.md"]
+    assert [d.text for d in response.documents] == ["text of a.md", "text of b.md"]
     assert response.error_code is None
     assert response.error_message is None
     assert response.conversation_id == 7
     assert response.trace_id == TRACE_ID
+
+
+def test_without_generation_returns_documents(generation):
+    docs = make_docs("a.md", "b.md")
+    docs[0].metadata.update({"Header 1": "Title", "id": "p1", "score": 0.5, "rerank_score": 0.9})
+
+    response = generation(make_documents(docs, options={"use_generation": False}))
+
+    generation.llm.call.assert_not_called()
+    assert response.status == ResponseStatus.COMPLETED
+    assert response.response == ""
+    assert response.error_code is None
+    assert response.doc_array == ["a.md", "b.md"]
+    assert response.documents[0].model_dump() == {
+        "id": "p1",
+        "text": "text of a.md",
+        "source": "a.md",
+        "headers": ["Title"],
+        "score": 0.5,
+        "rerank_score": 0.9,
+    }
+    assert response.documents[1].source == "b.md"
+
+
+@pytest.mark.parametrize("docs", [[], None])
+def test_without_generation_no_documents(generation, docs):
+    response = generation(make_documents(docs, options={"use_generation": False}))
+
+    generation.llm.call.assert_not_called()
+    assert response.status == ResponseStatus.NO_DOCUMENTS
+    assert response.documents == []
+
+
+def test_without_generation_failed_retrieval(generation):
+    documents = make_documents(make_docs("a.md"), options={"use_generation": False})
+    documents.event.fail(ResponseErrorCode.QDRANT_ERROR, "qdrant: timeout")
+
+    response = generation(documents)
+
+    assert response.status == ResponseStatus.FAILED
+    assert response.doc_array == []
+    assert response.documents == []
 
 
 def test_prompt_contains_query_and_numbered_documents(generation):
@@ -83,6 +126,7 @@ def test_llm_exception(generation):
     assert response.error_message == "503 from vLLM"
     assert response.response == ""
     assert response.doc_array == []
+    assert response.documents == []
 
 
 @pytest.mark.parametrize("content", ["", None])
@@ -107,6 +151,7 @@ def test_unexpected_error_is_internal_error(generation):
     assert response.error_code == ResponseErrorCode.INTERNAL_ERROR
     assert response.response == ""
     assert response.doc_array == []
+    assert response.documents == []
 
 
 @pytest.fixture
@@ -122,6 +167,13 @@ def test_joins_trace_from_event(generation, span):
     assert kwargs["name"] == "generation"
     assert kwargs["trace_context"] == {"trace_id": TRACE_ID}
     span.update_trace.assert_called_once_with(output="the answer")
+
+
+def test_trace_output_without_generation_is_sources(generation, span):
+    generation(make_documents(make_docs("a.md", "b.md"), options={"use_generation": False}))
+
+    span.update_trace.assert_called_once_with(output=["a.md", "b.md"])
+    assert "documents" not in span.update.call_args_list[0].kwargs["output"]
 
 
 def test_starts_new_trace_without_trace_id(generation, span):

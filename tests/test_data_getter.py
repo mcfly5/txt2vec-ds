@@ -211,10 +211,42 @@ def test_call_reranks_with_top_n_g_documents(make_getter, qdrant, reranker_cls):
 
 
 def test_call_without_reranker(make_getter, reranker_cls):
-    getter = make_getter(use_reranker=False)
-    getter(make_event())
-    assert getter.reranker is None
-    reranker_cls.assert_not_called()
+    make_getter(use_reranker=False)(make_event())
+    reranker_cls.return_value.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("conf_value", "override", "called"),
+    [
+        (False, True, True),
+        (True, False, False),
+        (True, None, True),
+        (False, None, False),
+    ],
+)
+def test_call_use_reranker_override(make_getter, reranker_cls, conf_value, override, called):
+    event = make_event()
+    event.options.use_reranker = override
+
+    make_getter(use_reranker=conf_value)(event)
+
+    assert reranker_cls.return_value.called is called
+
+
+def test_call_records_options_in_trace(make_getter):
+    getter = make_getter(use_reranker=True)
+    getter.langfuse = MagicMock()
+    event = make_event()
+    event.options.use_generation = False
+    event.options.use_reranker = False
+
+    getter(event)
+
+    span = getter.langfuse.start_as_current_span.return_value.__enter__.return_value
+    assert span.update_trace.call_args.kwargs["metadata"] == {
+        "use_generation": False,
+        "use_reranker": False,
+    }
 
 
 def test_call_skips_reranker_when_nothing_found(make_getter, qdrant, reranker_cls):
